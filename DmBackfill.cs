@@ -9,11 +9,17 @@ internal static class DmBackfill
             return [];
 
         var ids = value.Split(',', StringSplitOptions.TrimEntries);
-        if (ids.Any(id => !ulong.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var snowflake)
-            || snowflake == 0 || id[0] == '0'))
+        if (ids.Any(id => !IsChannelId(id)))
             throw new ArgumentException("DISCORD_DM_CHANNEL_IDS must contain comma-separated Discord channel IDs.");
 
         return ids.Distinct(StringComparer.Ordinal).ToArray();
+    }
+
+    internal static bool IsChannelId(string? id)
+    {
+        return !string.IsNullOrEmpty(id) && id[0] != '0'
+            && ulong.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var snowflake)
+            && snowflake != 0;
     }
 
     internal static bool IsDirectMessageChannel(JsonElement channel, string expectedId)

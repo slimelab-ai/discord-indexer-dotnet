@@ -64,21 +64,26 @@ export MONGODB_URI=mongodb://127.0.0.1:27019
 export MONGODB_DB=discord_index_dev
 ```
 
-## Opt-in DM history backfill
+## DM history backfill
 
-Set `DISCORD_DM_CHANNEL_IDS` to comma-separated **channel IDs** for existing
-one-to-one DMs with this bot, for example `DISCORD_DM_CHANNEL_IDS=123456789012345678`.
-Obtain consent to archive the conversation before enabling it. This is off by
-default. The indexer verifies each channel with Discord using the bot's token;
-it skips inaccessible channels, guild channels and group DMs. It does not discover
-DMs, create conversations or send messages.
+By default, the indexer fills in the history of one-to-one DMs this bot has
+seen, including DMs already known to the local archive. On a fresh database, a
+previously unknown DM becomes eligible after a live message arrives. Discord
+verifies the channel with the bot's own token; no user token, enumeration of
+unknown conversations, creation of DM channels, or message sending is used.
+Guild channels and group DMs are not accepted through this path.
 
-History uses the existing paginated, resumable backfill queue. Removing an ID
-and restarting stops further backfill for that channel but does not delete
-previously indexed messages or change live DM ingestion. Upgrade all workers
-sharing a database before opting in, and configure them with the same DM allowlist. DM history is stored with no guild ID:
-use `--channel <DM channel ID>` for intentional lookups, and always scope server
-lookups with `--guild <server ID>` so unrelated messages do not appear.
+- Set `INDEXER_DM_BACKFILL_ENABLED=false` to keep the old behavior. Disabling the
+  `DIRECT_MESSAGES` gateway intent also disables DM backfill.
+- Set `DISCORD_DM_CHANNEL_IDS` to comma-separated existing DM channel IDs to
+  restrict discovery to that list or seed a known conversation that hasn't
+  appeared in the archive yet.
+- Removing an ID from an explicit list and restarting stops that channel's
+  backfill; an empty/all-unset list restores automatic discovery. Opting out
+  stops further history backfills, not live ingestion or existing storage.
+- Upgrade all workers sharing a database and keep their settings identical.
+  Scope server lookups with `--guild <server ID>` and specific DM lookups
+  with `--channel <DM channel ID>`.
 
 ## Streaming message updates
 

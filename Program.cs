@@ -13,6 +13,7 @@ namespace DiscordIndexer;
 public class Program
 {
     internal static readonly HttpClient Http = new();
+    private const int DirectMessagesIntent = 1 << 12;
     private const int MessageContentIntent = 32768;
     private const int DefaultGatewayIntents = 37377; // GUILDS + GUILD_MESSAGES + DIRECT_MESSAGES + MESSAGE_CONTENT
 
@@ -46,7 +47,8 @@ public class Program
         _apiBase = apiBase;
         var gatewayUrl = GetEnv("DISCORD_GATEWAY_URL", "wss://gateway.discord.gg/?v=10&encoding=json");
         var guildIdsCsv = GetEnv("DISCORD_GUILD_IDS", "");
-        var dmChannelIds = DmBackfill.ParseChannelIds(GetEnv("DISCORD_DM_CHANNEL_IDS", ""));
+        var dmBackfillEnabled = bool.Parse(GetEnv("INDEXER_DM_BACKFILL_ENABLED", "true"));
+        var dmChannelIds = dmBackfillEnabled ? DmBackfill.ParseChannelIds(GetEnv("DISCORD_DM_CHANNEL_IDS", "")) : [];
         // Default intents:
         // - GUILDS (1)
         // - GUILD_MESSAGES (512)
@@ -114,15 +116,13 @@ public class Program
         foreach (var gid in guildIds)
             await SeedGuildChannels(apiBase, gid);
 
-        var verifiedDmIds = new List<string>();
-        foreach (var channelId in dmChannelIds)
-        {
-            if (!await VerifyDmChannel(apiBase, channelId)) continue;
-            await SeedBackfillChannel(channelId, guildId: null);
-            verifiedDmIds.Add(channelId);
-        }
+        var verifiedDmIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        // Keep discovery away from the live gateway path, including when the bot has no guilds.
+        var backfillDms = dmBackfillEnabled && (intents & DirectMessagesIntent) != 0;
+        if (backfillDms)
+            _ = Task.Run(() => DiscoverDmBackfills(apiBase, dmChannelIds, verifiedDmIds));
 
-        if (guildIds.Length > 0 || verifiedDmIds.Count > 0)
+        if (guildIds.Length > 0 || backfillDms)
         {
             Console.WriteLine($"Starting backfill workers: {_backfillWorkers} (pageSize={_backfillPageSize})");
             for (var i = 0; i < _backfillWorkers; i++)
@@ -273,6 +273,45 @@ public class Program
         }
     }
 
+    private static async Task DiscoverDmBackfills(
+        string apiBase, string[] explicitIds, ConcurrentDictionary<string, byte> verifiedDmIds)
+    {
+        if (_channels == null) return;
+        var lastAttempt = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+        while (true)
+        {
+            try
+            {
+                // TouchChannel already remembers channels seen by live ingestion. Missing guild_id
+                // is only a candidate, not evidence that this is an accessible, one-to-one DM.
+                var candidates = explicitIds.Length > 0
+                    ? explicitIds
+                    : (await _channels.DistinctAsync<string>("channel_id",
+                        Builders<BsonDocument>.Filter.Eq("guild_id", BsonNull.Value))).ToList().ToArray();
+                foreach (var id in candidates)
+                {
+                    if (!DmBackfill.IsChannelId(id) || verifiedDmIds.ContainsKey(id)) continue;
+                    var now = DateTimeOffset.UtcNow;
+                    if (lastAttempt.TryGetValue(id, out var triedAt) && now - triedAt < TimeSpan.FromMinutes(5))
+                        continue;
+
+                    lastAttempt[id] = now;
+                    if (!await VerifyDmChannel(apiBase, id)) continue;
+                    await SeedBackfillChannel(id, guildId: null);
+                    verifiedDmIds.TryAdd(id, 0);
+                    lastAttempt.Remove(id);
+                    await Task.Delay(Math.Max(0, _backfillRequestDelayMs));
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"WARN: DM backfill discovery could not complete: {ex.GetType().Name}.");
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(10));
+        }
+    }
+
     private static async Task<bool> VerifyDmChannel(string apiBase, string channelId)
     {
         try
@@ -322,13 +361,13 @@ public class Program
             await _backfill.InsertOneAsync(doc);
             Console.WriteLine($"Seeded backfill for channel {channelId}");
         }
-        catch
+        catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
         {
-            // ignore races
+            // Another worker seeded the same channel.
         }
     }
 
-    private static async Task BackfillWorkerLoop(string apiBase, IReadOnlyCollection<string> verifiedDmIds)
+    private static async Task BackfillWorkerLoop(string apiBase, ConcurrentDictionary<string, byte> verifiedDmIds)
     {
         if (_backfill == null) return;
 
@@ -336,7 +375,7 @@ public class Program
         {
             try
             {
-                var claim = await ClaimNextChannel(verifiedDmIds);
+                var claim = await ClaimNextChannel(verifiedDmIds.Keys);
                 if (claim == null)
                 {
                     await Task.Delay(2000);
@@ -365,7 +404,7 @@ public class Program
         }
     }
 
-    private static async Task<BsonDocument?> ClaimNextChannel(IReadOnlyCollection<string> verifiedDmIds)
+    private static async Task<BsonDocument?> ClaimNextChannel(ICollection<string> verifiedDmIds)
     {
         if (_backfill == null) return null;
 

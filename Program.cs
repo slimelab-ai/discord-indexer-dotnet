@@ -46,6 +46,7 @@ public class Program
         _apiBase = apiBase;
         var gatewayUrl = GetEnv("DISCORD_GATEWAY_URL", "wss://gateway.discord.gg/?v=10&encoding=json");
         var guildIdsCsv = GetEnv("DISCORD_GUILD_IDS", "");
+        var dmChannelIds = DmBackfill.ParseChannelIds(GetEnv("DISCORD_DM_CHANNEL_IDS", ""));
         // Default intents:
         // - GUILDS (1)
         // - GUILD_MESSAGES (512)
@@ -105,23 +106,27 @@ public class Program
 
             if (guildIds.Length == 0)
             {
-                Console.WriteLine("WARN: No guilds returned from /users/@me/guilds. Backfill disabled.");
+                Console.WriteLine("WARN: No guilds returned from /users/@me/guilds. Guild backfill disabled.");
                 Console.WriteLine("(Live gateway ingestion will still run.)");
             }
         }
 
-        if (guildIds.Length > 0)
-        {
-            foreach (var gid in guildIds)
-            {
-                await SeedGuildChannels(apiBase, gid);
-            }
+        foreach (var gid in guildIds)
+            await SeedGuildChannels(apiBase, gid);
 
+        var verifiedDmIds = new List<string>();
+        foreach (var channelId in dmChannelIds)
+        {
+            if (!await VerifyDmChannel(apiBase, channelId)) continue;
+            await SeedBackfillChannel(channelId, guildId: null);
+            verifiedDmIds.Add(channelId);
+        }
+
+        if (guildIds.Length > 0 || verifiedDmIds.Count > 0)
+        {
             Console.WriteLine($"Starting backfill workers: {_backfillWorkers} (pageSize={_backfillPageSize})");
             for (var i = 0; i < _backfillWorkers; i++)
-            {
-                _ = Task.Run(() => BackfillWorkerLoop(apiBase));
-            }
+                _ = Task.Run(() => BackfillWorkerLoop(apiBase, verifiedDmIds));
         }
 
         // Live gateway ingestion
@@ -268,7 +273,31 @@ public class Program
         }
     }
 
-    private static async Task SeedBackfillChannel(string channelId, string guildId)
+    private static async Task<bool> VerifyDmChannel(string apiBase, string channelId)
+    {
+        try
+        {
+            using var resp = await RateLimiter.GetAsync($"{apiBase}/channels/{channelId}", routeKey: "GET:/channels/:channelId");
+            if (!resp.IsSuccessStatusCode)
+            {
+                Console.WriteLine($"WARN: Cannot verify DM backfill channel {channelId}: {(int)resp.StatusCode}. Skipping.");
+                return false;
+            }
+
+            using var document = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            if (DmBackfill.IsDirectMessageChannel(document.RootElement, channelId)) return true;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            Console.WriteLine($"WARN: Cannot verify DM backfill channel {channelId}: {ex.GetType().Name}. Skipping.");
+            return false;
+        }
+
+        Console.WriteLine($"WARN: DM backfill channel {channelId} is not a matching one-to-one DM. Skipping.");
+        return false;
+    }
+
+    private static async Task SeedBackfillChannel(string channelId, string? guildId)
     {
         if (_backfill == null) return;
 
@@ -279,7 +308,7 @@ public class Program
         var doc = new BsonDocument
         {
             { "channel_id", channelId },
-            { "guild_id", guildId },
+            { "guild_id", guildId == null ? (BsonValue)BsonNull.Value : new BsonString(guildId) },
             { "cursor_before", BsonNull.Value },
             { "done", false },
             { "claimed", false },
@@ -299,7 +328,7 @@ public class Program
         }
     }
 
-    private static async Task BackfillWorkerLoop(string apiBase)
+    private static async Task BackfillWorkerLoop(string apiBase, IReadOnlyCollection<string> verifiedDmIds)
     {
         if (_backfill == null) return;
 
@@ -307,7 +336,7 @@ public class Program
         {
             try
             {
-                var claim = await ClaimNextChannel();
+                var claim = await ClaimNextChannel(verifiedDmIds);
                 if (claim == null)
                 {
                     await Task.Delay(2000);
@@ -336,12 +365,19 @@ public class Program
         }
     }
 
-    private static async Task<BsonDocument?> ClaimNextChannel()
+    private static async Task<BsonDocument?> ClaimNextChannel(IReadOnlyCollection<string> verifiedDmIds)
     {
         if (_backfill == null) return null;
 
         var staleCutoff = DateTime.UtcNow.Subtract(_backfillClaimTimeout);
+        // Persisted DM jobs must never resume when their channel is removed from the opt-in list.
+        var scope = Builders<BsonDocument>.Filter.Type("guild_id", BsonType.String);
+        if (verifiedDmIds.Count > 0)
+            scope |= Builders<BsonDocument>.Filter.Eq("guild_id", BsonNull.Value)
+                & Builders<BsonDocument>.Filter.In("channel_id", verifiedDmIds);
+
         var filter = Builders<BsonDocument>.Filter.And(
+            scope,
             Builders<BsonDocument>.Filter.Eq("done", false),
             Builders<BsonDocument>.Filter.Or(
                 Builders<BsonDocument>.Filter.Ne("claimed", true),

@@ -64,6 +64,22 @@ export MONGODB_URI=mongodb://127.0.0.1:27019
 export MONGODB_DB=discord_index_dev
 ```
 
+## Opt-in DM history backfill
+
+Set `DISCORD_DM_CHANNEL_IDS` to comma-separated **channel IDs** for existing
+one-to-one DMs with this bot, for example `DISCORD_DM_CHANNEL_IDS=123456789012345678`.
+Obtain consent to archive the conversation before enabling it. This is off by
+default. The indexer verifies each channel with Discord using the bot's token;
+it skips inaccessible channels, guild channels and group DMs. It does not discover
+DMs, create conversations or send messages.
+
+History uses the existing paginated, resumable backfill queue. Removing an ID
+and restarting stops further backfill for that channel but does not delete
+previously indexed messages or change live DM ingestion. Upgrade all workers
+sharing a database before opting in, and configure them with the same DM allowlist. DM history is stored with no guild ID:
+use `--channel <DM channel ID>` for intentional lookups, and always scope server
+lookups with `--guild <server ID>` so unrelated messages do not appear.
+
 ## Streaming message updates
 
 Live `MESSAGE_UPDATE` events are coalesced per message and written only after the

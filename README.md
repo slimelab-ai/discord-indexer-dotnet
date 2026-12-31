@@ -195,3 +195,10 @@ register a task, import credentials, or bypass PowerShell execution policy.
 Configure logging in your wrapper before using a hidden run. For troubleshooting,
 run the executable or wrapper directly in a terminal. Windows Script Host must
 be enabled; machines that disable VBScript cannot use this optional launcher.
+
+## Optional Discord message sending
+
+The normal indexer and OpenClaw skill remain read-only. Administrators who
+explicitly want an operator-controlled sender can review the separate
+[optional sender](operator/README.md). It is not installed or enabled by the
+normal indexer scripts and does not read the indexer's bot credentials.
